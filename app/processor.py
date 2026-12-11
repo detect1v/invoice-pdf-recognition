@@ -9,13 +9,21 @@ import pymupdf
 
 from .ai import DailyLimit, PageError, ProviderError, extract
 from .schemas import Invoice, Job, Line, Page
-from .validator import validate
+from .quality import assess
+from .validator import check
+from .source_validator import verify_source
 
 
-def split(data: bytes, mime: str, job: Job) -> Iterator[tuple[range, bytes]]:
+def fragment(pdf, first, last):
+    with pymupdf.open() as part:
+        part.insert_pdf(pdf, from_page=first, to_page=last)
+        return part.tobytes()
+
+
+def split(data: bytes, mime: str, job: Job, source: dict) -> Iterator[tuple[range, bytes, bytes | None]]:
     if mime != "application/pdf":
         job.total_pages = 1
-        yield range(1, 2), data
+        yield range(1, 2), data, None
         return
     with pymupdf.open(stream=data, filetype="pdf") as pdf:
         if pdf.needs_pass:
@@ -26,9 +34,10 @@ def split(data: bytes, mime: str, job: Job) -> Iterator[tuple[range, bytes]]:
             raise ProviderError("PAGES_PER_REQUEST must be between 1 and 5.")
         for index in range(0, len(pdf), size):
             end = min(index + size, len(pdf))
-            with pymupdf.open() as page:
-                page.insert_pdf(pdf, from_page=index, to_page=end - 1)
-                yield range(index + 1, end + 1), page.tobytes()
+            for i in range(index, end):
+                source[i + 1] = pdf[i].get_text("words")
+            context = fragment(pdf, index - 1, index - 1) if index else None
+            yield range(index + 1, end + 1), fragment(pdf, index, end - 1), context
 
 
 def merge(pages: dict[int, Page], issues: list[str]) -> Invoice:
@@ -45,40 +54,52 @@ def merge(pages: dict[int, Page], issues: list[str]) -> Invoice:
 
 async def process(job: Job, data: bytes, mime: str):
     pages = {}
-    try:
-        async with httpx.AsyncClient(timeout=60) as client:
-            for batch in batched(split(data, mime, job), 5):
-                results = await asyncio.gather(
-                    *(extract(client, content, mime, nums) for nums, content in batch),
-                    return_exceptions=True,
-                )
-                exhausted = False
-                for (nums, _), result in zip(batch, results):
-                    job.processed_pages += len(nums)
-                    if isinstance(result, DailyLimit):
-                        exhausted = True
-                    elif isinstance(result, PageError):
-                        job.failed_pages.extend(nums)
-                        job.issues.append(f"Pages {nums.start}-{nums.stop - 1}: {result}")
-                    elif isinstance(result, Exception):
-                        raise result
-                    else:
-                        pages.update(result)
-                if exhausted:
-                    job.failed_pages = sorted(set(range(1, job.total_pages + 1)) - pages.keys())
-                    job.issues.append("Gemini daily quota exhausted (HTTP 429). Remaining pages skipped.")
-                    break
+    source = {}
+    exhausted = False
+    timeout = float(os.getenv("PROCESSING_TIMEOUT", "900"))
 
+    async def read_group(nums, content, context):
+        nonlocal exhausted
+        try:
+            pages.update(await extract(client, content, mime, nums, context))
+        except DailyLimit:
+            exhausted = True
+        except PageError as exc:
+            job.issues.append(f"Pages {nums.start}-{nums.stop - 1}: {exc}")
+        job.processed_pages += len(nums)
+
+    try:
+        try:
+            async with asyncio.timeout(timeout), httpx.AsyncClient(timeout=60) as client:
+                for batch in batched(split(data, mime, job, source), 5):
+                    results = await asyncio.gather(
+                        *(read_group(*group) for group in batch), return_exceptions=True
+                    )
+                    for error in results:
+                        if isinstance(error, Exception):
+                            raise error
+                    if exhausted:
+                        job.issues.append("Gemini daily quota exhausted (HTTP 429). Remaining pages skipped.")
+                        break
+        except TimeoutError:
+            job.issues.append(f"Processing time limit exceeded ({timeout:g} seconds).")
+        except ProviderError as exc:
+            job.issues.append(str(exc))
+
+        job.failed_pages = sorted(set(range(1, job.total_pages + 1)) - pages.keys())
         if pages:
             invoice = merge(pages, job.issues)
-            job.issues.extend(validate(invoice))
+            found = check(invoice)
+            verify_source(invoice, source, pages, found)
+            job.issues.extend(found.issues)
+            for index in found.bad_items:
+                invoice.items[index].suspect = True
             if invoice.items or invoice.supplier or invoice.total is not None:
                 job.result = invoice
+                job.quality = assess(invoice, found, job)
                 job.status = "needs_review" if job.issues else "completed"
                 return
         job.issues.append("No usable invoice data.")
-    except ProviderError as exc:
-        job.issues.append(str(exc))
     except (pymupdf.FileDataError, ValueError):
         job.issues.append("Cannot read document. Check for damage or password protection.")
     except Exception:

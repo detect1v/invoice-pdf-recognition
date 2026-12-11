@@ -49,7 +49,8 @@ class DailyLimit(ProviderError):
     pass
 
 
-async def extract(client: httpx.AsyncClient, data: bytes, mime: str, numbers: range) -> dict[int, Page]:
+async def extract(client: httpx.AsyncClient, data: bytes, mime: str, numbers: range,
+                  context: bytes | None = None) -> dict[int, Page]:
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise ProviderError("GEMINI_API_KEY is missing.")
@@ -69,6 +70,21 @@ async def extract(client: httpx.AsyncClient, data: bytes, mime: str, numbers: ra
         "generationConfig": {"responseMimeType": "application/json",
                              "responseJsonSchema": (Chunk if multi else Page).model_json_schema()},
     }
+    if mime == "application/pdf":
+        instruction["text"] += (
+            " The first attachment contains the target pages. Assign a split item only to"
+            " the page where its final amount appears. Omit trailing descriptions that"
+            " clearly continue on the next page. Keep complete items with missing fields."
+        )
+    if context:
+        instruction["text"] += (
+            f" The second attachment (page {numbers.start - 1}) is context only."
+            " Use its trailing text only to complete a row continued on the first target"
+            " page. Never return the context page, its complete rows, headers or totals."
+        )
+        payload["contents"][0]["parts"].append({"inlineData": {
+            "mimeType": mime, "data": base64.b64encode(context).decode()
+        }})
     for attempt in range(2):
         try:
             async with SLOTS:

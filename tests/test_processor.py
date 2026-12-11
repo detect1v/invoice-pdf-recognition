@@ -198,3 +198,57 @@ def test_rate_limit(monkeypatch):
         assert clock[0] == 60
 
     asyncio.run(run())
+
+
+
+
+def test_quality_complete(gemini):
+    calls, options = gemini
+    options.update(count=3)
+    job = submit(pdf(3))
+    assert job["status"] == "completed", job["issues"]
+    assert job["quality"] == {"score": 100, "level": "high",
+                              "parts": {"lines": 1.0, "totals": 1.0, "coverage": 1.0, "header": 1.0}}
+    assert not any(row["suspect"] for row in job["result"]["items"])
+
+
+def test_quality_drops_when_page_is_lost(gemini):
+    calls, options = gemini
+    options.update(count=3, fail=2)
+    job = submit(pdf(3))
+    assert job["status"] == "needs_review"
+    quality = job["quality"]
+    assert quality["parts"]["coverage"] == 0.67
+    assert quality["parts"]["totals"] == 0
+    assert quality["level"] == "low"
+
+
+def test_quality_missing_for_failed_job(gemini):
+    calls, options = gemini
+    options.update(fail=1)
+    assert submit(pdf(1))["quality"] is None
+
+
+def test_bad_line_is_marked_suspect():
+    from app.schemas import Invoice
+    from app.validator import check
+    data = json.loads(page_json(1, {"count": 1, "total": 2}))
+    good = dict(data["items"][0], page=1)
+    wrong = dict(good, amount=5)
+    data["items"] = [good, wrong]
+    found = check(Invoice(**data))
+    assert found.bad_items == {1}
+    assert found.totals == "mismatch"
+
+
+def test_assess_without_printed_totals_is_only_medium():
+    from app.quality import assess
+    from app.schemas import Invoice, Job
+    from app.validator import check
+    data = json.loads(page_json(1, {"count": 2}))
+    data["items"][0]["page"] = 1
+    invoice = Invoice(**data)
+    found = check(invoice)
+    assert found.totals == "unknown"
+    quality = assess(invoice, found, Job(task_id="x", total_pages=1))
+    assert (quality.score, quality.level) == (80, "medium")

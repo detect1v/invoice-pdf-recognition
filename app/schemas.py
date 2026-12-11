@@ -16,6 +16,8 @@ class Item(BaseModel):
 
 class Line(Item):
     page: int
+    source: Literal["matched", "mismatch", "unavailable"] = "unavailable"
+    suspect: bool = False  # failed a check, show it to the user
 
 
 class Page(BaseModel):
@@ -44,11 +46,18 @@ class Invoice(Page):
     items: list[Line]
 
 
+class Quality(BaseModel):
+    score: int  # 0-100
+    level: Literal["high", "medium", "low"]
+    parts: dict[str, float]  # lines, totals, coverage, header: each from 0 to 1
+
+
 class Job(BaseModel):
     task_id: str
     status: Literal["processing", "completed", "needs_review", "failed"] = "processing"
     total_pages: int = 0
     processed_pages: int = 0
     failed_pages: list[int] = []
+    quality: Quality | None = None
     result: Invoice | None = None
     issues: list[str] = []
